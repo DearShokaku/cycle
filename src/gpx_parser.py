@@ -1,9 +1,13 @@
 import gpxpy
 import gpxpy.gpx
 import pandas as pd
+import numpy as np
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from datetime import datetime
+
+
+EARTH_RADIUS = 6371000
 
 
 @dataclass
@@ -49,7 +53,7 @@ class GPXParser:
                     track_point = self._parse_point(point)
                     self.track_points.append(track_point)
         
-        self._calculate_distances()
+        self._calculate_distances_vectorized()
         self._calculate_summary()
         
         return self.to_dataframe()
@@ -119,90 +123,114 @@ class GPXParser:
                     return None
         return None
 
-    def _calculate_distances(self):
+    def _calculate_distances_vectorized(self):
         if len(self.track_points) < 2:
+            if len(self.track_points) == 1:
+                self.track_points[0].distance = 0.0
             return
         
-        self.track_points[0].distance = 0.0
+        n = len(self.track_points)
         
-        for i in range(1, len(self.track_points)):
-            prev = self.track_points[i-1]
-            curr = self.track_points[i]
-            
-            dist = self._haversine_distance(
-                prev.latitude, prev.longitude,
-                curr.latitude, curr.longitude
-            )
-            
-            curr.distance = prev.distance + dist
-
-    def _haversine_distance(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-        import math
-        R = 6371000
-        lat1_rad = math.radians(lat1)
-        lat2_rad = math.radians(lat2)
-        dlat = math.radians(lat2 - lat1)
-        dlon = math.radians(lon2 - lon1)
+        latitudes = np.array([p.latitude for p in self.track_points], dtype=np.float64)
+        longitudes = np.array([p.longitude for p in self.track_points], dtype=np.float64)
         
-        a = math.sin(dlat/2)**2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlon/2)**2
-        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+        lat_rad = np.radians(latitudes)
+        lon_rad = np.radians(longitudes)
         
-        return R * c
+        lat1 = lat_rad[:-1]
+        lat2 = lat_rad[1:]
+        lon1 = lon_rad[:-1]
+        lon2 = lon_rad[1:]
+        
+        dlat = lat2 - lat1
+        dlon = lon2 - lon1
+        
+        a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+        c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
+        
+        segment_distances = EARTH_RADIUS * c
+        
+        cumulative_distances = np.concatenate([[0.0], np.cumsum(segment_distances)])
+        
+        for i, point in enumerate(self.track_points):
+            point.distance = cumulative_distances[i]
 
     def _calculate_summary(self):
         if not self.track_points:
             self.summary = None
             return
         
-        elevations = [p.elevation for p in self.track_points if p.elevation is not None]
-        powers = [p.power for p in self.track_points if p.power is not None]
-        heart_rates = [p.heart_rate for p in self.track_points if p.heart_rate is not None]
-        cadences = [p.cadence for p in self.track_points if p.cadence is not None]
+        elevations = np.array([p.elevation for p in self.track_points], dtype=np.float64)
+        powers = np.array([p.power for p in self.track_points], dtype=np.float64)
+        heart_rates = np.array([p.heart_rate for p in self.track_points], dtype=np.float64)
+        cadences = np.array([p.cadence for p in self.track_points], dtype=np.float64)
         
-        total_distance = self.track_points[-1].distance if self.track_points else 0
-        total_time = self._calculate_total_time()
+        total_distance = self.track_points[-1].distance if self.track_points else 0.0
+        total_time = self._calculate_total_time_vectorized()
         
-        elevation_gain = self._calculate_elevation_gain()
+        elevation_gain = self._calculate_elevation_gain_vectorized()
+        
+        valid_elevations = elevations[~np.isnan(elevations)]
+        valid_powers = powers[~np.isnan(powers)]
+        valid_hrs = heart_rates[~np.isnan(heart_rates)]
+        valid_cadences = cadences[~np.isnan(cadences)]
         
         self.summary = TrackSummary(
-            total_distance=total_distance / 1000,
-            total_time=total_time / 3600,
-            avg_speed=(total_distance / total_time) * 3.6 if total_time > 0 else 0,
-            avg_power=sum(powers) / len(powers) if powers else None,
-            avg_heart_rate=sum(heart_rates) / len(heart_rates) if heart_rates else None,
-            avg_cadence=sum(cadences) / len(cadences) if cadences else None,
-            max_elevation=max(elevations) if elevations else None,
-            min_elevation=min(elevations) if elevations else None,
+            total_distance=total_distance / 1000 if total_distance else 0.0,
+            total_time=total_time / 3600 if total_time else 0.0,
+            avg_speed=(total_distance / total_time) * 3.6 if total_time > 0 else 0.0,
+            avg_power=np.mean(valid_powers) if len(valid_powers) > 0 else None,
+            avg_heart_rate=np.mean(valid_hrs) if len(valid_hrs) > 0 else None,
+            avg_cadence=np.mean(valid_cadences) if len(valid_cadences) > 0 else None,
+            max_elevation=np.max(valid_elevations) if len(valid_elevations) > 0 else None,
+            min_elevation=np.min(valid_elevations) if len(valid_elevations) > 0 else None,
             elevation_gain=elevation_gain
         )
 
-    def _calculate_total_time(self) -> float:
+    def _calculate_total_time_vectorized(self) -> float:
         if len(self.track_points) < 2:
-            return 0
+            return 0.0
         
-        first_time = self.track_points[0].time
-        last_time = self.track_points[-1].time
+        times = np.array([p.time for p in self.track_points], dtype=object)
         
-        if first_time and last_time:
-            return (last_time - first_time).total_seconds()
+        valid_mask = np.array([t is not None for t in times], dtype=bool)
         
-        return (len(self.track_points) - 1)
+        if np.sum(valid_mask) < 2:
+            return float(len(self.track_points) - 1)
+        
+        valid_times = times[valid_mask]
+        
+        time_deltas = np.diff(valid_times)
+        
+        total_seconds = np.sum([delta.total_seconds() for delta in time_deltas])
+        
+        return float(total_seconds)
 
-    def _calculate_elevation_gain(self) -> float:
+    def _calculate_elevation_gain_vectorized(self) -> float:
         if len(self.track_points) < 2:
-            return 0
+            return 0.0
         
-        gain = 0.0
-        for i in range(1, len(self.track_points)):
-            prev_elev = self.track_points[i-1].elevation
-            curr_elev = self.track_points[i].elevation
-            
-            if prev_elev is not None and curr_elev is not None:
-                diff = curr_elev - prev_elev
-                if diff > 0:
-                    gain += diff
+        elevations = np.array([p.elevation for p in self.track_points], dtype=np.float64)
         
-        return gain
+        valid_mask = ~np.isnan(elevations)
+        
+        if np.sum(valid_mask) < 2:
+            return 0.0
+        
+        valid_indices = np.where(valid_mask)[0]
+        
+        if len(valid_indices) < 2:
+            return 0.0
+        
+        valid_elevations = elevations[valid_indices]
+        
+        elevation_diffs = np.diff(valid_elevations)
+        
+        gains = elevation_diffs[elevation_diffs > 0]
+        
+        total_gain = np.sum(gains)
+        
+        return float(total_gain)
 
     def to_dataframe(self) -> pd.DataFrame:
         data = {
@@ -220,7 +248,10 @@ class GPXParser:
         
         df['elapsed_time'] = df.index
         if df['time'].notna().any():
-            df['elapsed_time'] = (df['time'] - df['time'].iloc[0]).dt.total_seconds()
+            valid_times = df['time'].dropna()
+            if len(valid_times) >= 2:
+                first_valid_time = valid_times.iloc[0]
+                df['elapsed_time'] = (df['time'] - first_valid_time).dt.total_seconds()
         
         return df
 
