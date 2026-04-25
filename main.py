@@ -27,7 +27,7 @@ import folium
 class CustomPlotWidget(pg.PlotWidget):
     region_selected = pyqtSignal(int, int)
     
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, y_min: float = 0, y_max_padding: float = 1.2):
         super().__init__(parent)
         self.setMenuEnabled(True)
         self.setBackground('w')
@@ -49,10 +49,23 @@ class CustomPlotWidget(pg.PlotWidget):
         self.has_region = False
         self.start_idx = 0
         self.end_idx = 0
+        
+        self.x_min_limit = None
+        self.x_max_limit = None
+        self.y_min_limit = y_min
+        self.y_max_limit = None
+        self.y_max_padding = y_max_padding
+        
+        self.setMouseEnabled(x=True, y=True)
+        self.enableAutoRange()
 
     def set_data(self, df: pd.DataFrame, x_col: str = 'elapsed_time'):
         self.data_df = df
         self.data_x = df[x_col].values
+        
+        if len(self.data_x) > 0:
+            self.x_min_limit = self.data_x[0]
+            self.x_max_limit = self.data_x[-1]
         
         self.clear()
         if self.has_region:
@@ -71,6 +84,10 @@ class CustomPlotWidget(pg.PlotWidget):
         if not np.any(valid_mask):
             return
         
+        valid_y = y_data[valid_mask]
+        if len(valid_y) > 0:
+            self.y_max_limit = np.max(valid_y) * self.y_max_padding
+        
         if color is None:
             color = self.pen_colors.get(y_col, (100, 100, 100))
         
@@ -82,6 +99,52 @@ class CustomPlotWidget(pg.PlotWidget):
         
         self.addLegend()
         self.enableAutoRange()
+        
+        self._apply_zoom_limits()
+
+    def _apply_zoom_limits(self):
+        if self.x_min_limit is not None and self.x_max_limit is not None:
+            x_padding = (self.x_max_limit - self.x_min_limit) * 0.05
+            min_x_range = (self.x_max_limit - self.x_min_limit) * 0.02
+            
+            self.setXRange(
+                self.x_min_limit - x_padding, 
+                self.x_max_limit + x_padding,
+                padding=0
+            )
+            
+            self.getViewBox().setLimits(
+                xMin=self.x_min_limit - x_padding,
+                xMax=self.x_max_limit + x_padding,
+                yMin=self.y_min_limit,
+                yMax=self.y_max_limit if self.y_max_limit else None,
+                minXRange=min_x_range
+            )
+
+    def wheelEvent(self, event):
+        if self.data_x is None or len(self.data_x) < 2:
+            super().wheelEvent(event)
+            return
+        
+        view_box = self.getViewBox()
+        current_range = view_box.viewRange()
+        x_min, x_max = current_range[0]
+        y_min, y_max = current_range[1]
+        
+        total_x_range = self.x_max_limit - self.x_min_limit if self.x_max_limit and self.x_min_limit else 1
+        min_x_range = total_x_range * 0.02
+        
+        super().wheelEvent(event)
+        
+        new_range = view_box.viewRange()
+        new_x_min, new_x_max = new_range[0]
+        new_x_width = new_x_max - new_x_min
+        
+        if new_x_width < min_x_range:
+            center = (new_x_min + new_x_max) / 2
+            view_box.setXRange(center - min_x_range/2, center + min_x_range/2, padding=0)
+        
+        view_box.autoRange(padding=0.05)
 
     def enable_region_selection(self):
         if not self.has_region and self.data_x is not None:

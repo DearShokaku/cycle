@@ -61,9 +61,10 @@ class GPXParser:
         
         if point.extensions:
             for ext in point.extensions:
-                power = self._extract_extension(ext, 'power') or power
-                heart_rate = self._extract_extension(ext, 'hr') or heart_rate
-                cadence = self._extract_extension(ext, 'cad') or cadence
+                extracted = self._extract_all_extensions(ext)
+                power = extracted.get('power') or power
+                heart_rate = extracted.get('heart_rate') or heart_rate
+                cadence = extracted.get('cadence') or cadence
         
         return TrackPoint(
             latitude=point.latitude,
@@ -74,6 +75,40 @@ class GPXParser:
             heart_rate=heart_rate,
             cadence=cadence
         )
+
+    def _extract_all_extensions(self, element) -> Dict[str, Optional[int]]:
+        result = {}
+        
+        def _get_local_tag(tag: str) -> str:
+            if '}' in tag:
+                return tag.split('}', 1)[1].lower()
+            return tag.lower()
+        
+        def _search_element(elem):
+            tag = _get_local_tag(elem.tag)
+            
+            if elem.text and elem.text.strip():
+                if tag == 'power':
+                    try:
+                        result['power'] = int(float(elem.text.strip()))
+                    except (ValueError, TypeError):
+                        pass
+                elif tag in ['hr', 'heartrate', 'heart_rate', 'heartratebpm']:
+                    try:
+                        result['heart_rate'] = int(float(elem.text.strip()))
+                    except (ValueError, TypeError):
+                        pass
+                elif tag in ['cad', 'cadence', 'runcadence']:
+                    try:
+                        result['cadence'] = int(float(elem.text.strip()))
+                    except (ValueError, TypeError):
+                        pass
+            
+            for child in elem:
+                _search_element(child)
+        
+        _search_element(element)
+        return result
 
     def _extract_extension(self, extension, tag_name: str) -> Optional[int]:
         for child in extension:
